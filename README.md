@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/banner.jpg" alt="BountyForge" width="100%" />
+</p>
+
 # BountyForge — AI-Assisted Vulnerability Research Pipeline
 
 [![CI](https://github.com/deadheadtn/bounty-forge-public/actions/workflows/ci.yml/badge.svg)](https://github.com/deadheadtn/bounty-forge-public/actions/workflows/ci.yml)
