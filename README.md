@@ -1,34 +1,78 @@
-# vuln-workflow — AI Bug Bounty Pipeline
+# BountyForge — AI-Assisted Vulnerability Research Pipeline
 
-Automated vulnerability research pipeline combining static code analysis and live web hunting, triaged by AI models via AWS Bedrock. Inspired by se1en / CyKor (Feb + Jun 2026 blog posts).
+[![CI](https://github.com/deadheadtn/bounty-forge-public/actions/workflows/ci.yml/badge.svg)](https://github.com/deadheadtn/bounty-forge-public/actions/workflows/ci.yml)
+![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-blue.svg)
+![AWS Bedrock](https://img.shields.io/badge/LLM-AWS%20Bedrock%20%7C%20Anthropic-orange.svg)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-**No external API keys needed** — everything runs through AWS Bedrock.
+Automated vulnerability research pipeline combining static code auditing (`workflow.py`), live web hunting (`web_hunter.py`), a FastAPI endpoint scanner service (`shelley.py`), and a Burp Suite MCP bridge (`bountyforge_local/burp_bridge.py`) triaged by AI models via AWS Bedrock (with optional Anthropic / `exe.dev` gateway fallback).
+
+> **Authorized targets only.** Active scanning (`--confirm-authorized` / Phases 4–5) must strictly be used against programs with explicit scope permission.
+
+---
+
+## Architecture
+
+```mermaid
+flowchart LR
+    Host["runner.py (Host CLI)"] -->|docker exec| Kali["Kali Linux Container"]
+    Kali --> Code["workflow.py (Semgrep + Chunker)"]
+    Kali --> Web["web_hunter.py (subfinder · httpx · katana · nuclei · dalfox · sqlmap)"]
+    Burp["Burp Suite Pro MCP (:9876)"] -->|SSE| Bridge["bountyforge_local/burp_bridge.py"]
+    Bridge -->|SSH queue| Shelley["shelley.py (FastAPI Scanner API)"]
+    Code --> Bedrock["AWS Bedrock / Claude Sonnet & Haiku"]
+    Web --> Bedrock
+    Shelley --> Bedrock
+    Bedrock --> Reports["reports/ (Markdown + JSON)"]
+```
 
 ---
 
 ## Repository Layout
 
-```
-vuln-workflow/
-├── Dockerfile          # Kali Linux image with full toolchain
-├── runner.py           # Host-side driver (docker exec, no SSH needed)
-├── workflow.py         # Static code audit pipeline (source repos)
-├── web_hunter.py       # Live web bug bounty pipeline (live targets)
-└── reports/            # All output lands here (host-mounted volume)
+```text
+bounty-forge-public/
+├── Dockerfile                      # Kali Linux image with full Go/Python recon toolchain
+├── runner.py                       # Host-side container driver (docker exec, no SSH needed)
+├── workflow.py                     # Static code audit pipeline (source repos & Solidity)
+├── web_hunter.py                   # Live web bug bounty pipeline (6-phase recon & triage)
+├── shelley.py                      # FastAPI automated endpoint scanner service
+├── METHODOLOGY.md                  # End-to-end audit process & false-positive kill-gates
+├── bountyforge_local/
+│   ├── burp_bridge.py              # Local Burp Suite MCP -> remote scanner bridge
+│   └── README.md                   # Two-machine runbook & operations guide
+├── .github/workflows/ci.yml        # Automated Python syntax & validation workflow
+├── .env.example                    # Environment variables template
+└── LICENSE
 ```
 
 ---
 
 ## Quick Start
 
-### 1. Build the Docker image
+### 1. Configure Environment
+
+```bash
+cp .env.example .env
+aws configure   # Required for Bedrock inference (bedrock:InvokeModel)
+```
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `AWS_REGION` | `us-east-1` | AWS Bedrock region for cross-region Claude inference |
+| `ANTHROPIC_API_KEY` | *(optional)* | Direct Anthropic API fallback if not using Bedrock |
+| `BOUNTY_FORGE_HOST` | `scanner.example.com` | Remote scanner VM host for `shelley.py` / `burp_bridge.py` |
+| `DISCORD_WEBHOOK` | *(optional)* | Webhook URL for real-time confirmed-finding alerts |
+| `NOTIFY_EMAIL` | *(optional)* | Optional notification address |
+
+### 2. Build the Docker Image
 
 ```bash
 python3 runner.py build
-# First build takes ~10-15 min (Go tools + nuclei templates)
+# First build installs Go recon tools + nuclei templates (~10-15 min)
 ```
 
-### 2. Live web hunt (authorized targets only)
+### 3. Live Web Hunt (Authorized Targets Only)
 
 ```bash
 python3 runner.py web --target example.com --platform h1
@@ -36,25 +80,22 @@ python3 runner.py web --target example.com --platform intigriti --phase recon
 python3 runner.py web --target example.com --scope-file scope.txt --platform bugcrowd
 ```
 
-### 3. Static source-code audit
+### 4. Static Source-Code Audit
 
 ```bash
-# Clone the target repo first, then point at it
 git clone https://github.com/org/target-app /tmp/target-app
 python3 runner.py code --repo /tmp/target-app --platform intigriti
+python3 runner.py code --repo /tmp/defi-protocol --solidity --platform immunefi
 ```
 
-### 4. Manual shell (for ad-hoc tool use)
+### 5. Container Utilities & Direct Execution
 
 ```bash
-python3 runner.py shell          # bash inside the container
-python3 runner.py logs           # tail container output
-python3 runner.py stop           # teardown
-```
+python3 runner.py shell          # Interactive shell inside the container
+python3 runner.py logs           # Tail container output
+python3 runner.py stop           # Stop container
 
-### Without Docker (direct)
-
-```bash
+# Direct host execution without Docker:
 pip3 install boto3 semgrep arjun
 python3 workflow.py /path/to/repo --platform intigriti
 python3 web_hunter.py --target example.com --platform h1 --confirm-authorized
@@ -62,82 +103,50 @@ python3 web_hunter.py --target example.com --platform h1 --confirm-authorized
 
 ---
 
-## Architecture
+## Pipelines & Verification Gates
 
-### Static Code Pipeline — `workflow.py`
+### Static Code Pipeline (`workflow.py`)
 
-```
-Stage 0  Semgrep         SAST scan (p/owasp-top-ten, p/secrets, lang-specific)
-Stage 1  Preprocess      Walk repo, chunk files (~1k tokens), tag by role
-Stage 2  Finding         GLM-4.7 — dual-prompt routing, high recall
-Stage 3  Semi-Triage     Domain-aware gates → REAL / NEEDS_VALIDATION / FALSE_POSITIVE
-Stage 4  Final Triage    Claude Sonnet — reference-parity + assumption validation,
-                         then platform-formatted report. Unproven assumptions are
-                         held as "NEEDS VALIDATION" and never written as findings.
+```text
+Stage 0  Semgrep       SAST scan (p/owasp-top-ten, p/secrets, lang-specific)
+Stage 1  Preprocess    Walk repo, chunk files (~16k chars), tag role (auth/api/data/general)
+Stage 2  Finding       High-recall dual-prompt routing (Claude Haiku via Bedrock)
+Stage 3  Semi-Triage   Domain-aware kill-gates -> REAL / NEEDS_VALIDATION / FALSE_POSITIVE
+Stage 4  Final Triage  Deep validation (Claude Sonnet) -> platform-formatted Markdown report
 ```
 
-> **Read [METHODOLOGY.md](METHODOLOGY.md) first.** It defines the end-to-end process
-> (Scope → Recon → Discovery → Triage → **Validation** → Report) and the kill-gates that
-> prevent invalid/by-design submissions from reaching a program. Stage 3/4 in the code
-> enforce those gates: reference-implementation parity, by-design detection, and
-> runtime-semantics verification.
+> **Read [METHODOLOGY.md](METHODOLOGY.md) first.** It defines the end-to-end process (`Scope -> Recon -> Discovery -> Triage -> Validation -> Report`) and the strict kill-gates that hold unproven assumptions as `NEEDS VALIDATION`.
 
 **Dual-prompt routing (Stage 2):**
-- `auth` / `api_handler` chunks → IDOR/RBAC/PrivEsc prompt
-- `data_layer` / `file_handling` / `general` → SQLi/SSRF/XSS/CmdInjection prompt
+- `auth` / `api_handler` chunks -> IDOR / RBAC / Privilege Escalation prompt
+- `data_layer` / `file_handling` / `general` chunks -> SQLi / SSRF / XSS / Command Injection prompt
 
-### Live Web Pipeline — `web_hunter.py`
+### Live Web Pipeline (`web_hunter.py`)
 
-```
-Phase 1  Subdomain enum     subfinder + crt.sh
-Phase 2  Probe & fingerprint httpx — alive hosts, status codes, tech stack
-Phase 3  URL discovery       katana + gau + waybackurls + arjun
-Phase 4  Active scan         nuclei + feroxbuster + ffuf + dalfox
-Phase 5  Deep checks         sqlmap + nikto
-Phase 6  AI triage           Claude Sonnet — rate, deduplicate, write reports
-```
-
-### Docker + runner.py
-
-```
-Host (runner.py)
-  └── docker exec → vuln-runner (persistent Kali container)
-        ├── volume: ./reports → /reports
-        └── volume: ~/.aws   → /root/.aws (read-only, for Bedrock)
+```text
+Phase 1  Subdomain Enum      subfinder + crt.sh
+Phase 2  Probe & Tech        httpx alive host & stack fingerprinting
+Phase 3  URL Discovery       katana + gau + waybackurls + arjun
+Phase 4  Active Scan         nuclei + feroxbuster + ffuf + dalfox
+Phase 5  Deep Checks         sqlmap + nikto
+Phase 6  AI Triage           Claude Sonnet rating, deduplication & report generation
 ```
 
-No SSH. `docker exec` is the control plane. Reports land on the host via bind mount.
+### Burp Suite Bridge (`bountyforge_local/burp_bridge.py`) & `shelley.py`
+
+See [bountyforge_local/README.md](bountyforge_local/README.md) for running the local Burp Suite Pro MCP SSE bridge (`127.0.0.1:9876`) with the FastAPI endpoint scanner service (`shelley.py`).
 
 ---
 
 ## Model Mapping
 
-| Stage | Original (se1en) | This workflow |
-|-------|-----------------|---------------|
-| Finding | GLM-4.7 | `zai.glm-4.7` (Bedrock) |
-| Semi-Triage | GLM-5 | `zai.glm-5` (Bedrock) |
-| Final Triage | GPT-5 / Codex | `us.anthropic.claude-sonnet-4-6` (Bedrock) |
+| Stage | Static (`workflow.py`) | Live Web (`web_hunter.py`) |
+|---|---|---|
+| Finding / Recon | `us.anthropic.claude-haiku-4-5-20251001-v1:0` | Tooling (`nuclei`, `dalfox`, `sqlmap`) |
+| Semi-Triage | `us.anthropic.claude-haiku-4-5-20251001-v1:0` | Rule filtering & deduplication |
+| Final Triage | `us.anthropic.claude-sonnet-4-6` (Bedrock) | `us.anthropic.claude-sonnet-4-6` (Bedrock / Anthropic) |
 
-GLM models handle the high-volume cheap passes. Claude only touches the final small set.
-
----
-
-## Environment
-
-- AWS credentials: `aws configure` or IAM role with `bedrock:InvokeModel` permission
-- Region: `us-east-1` (GLM + Anthropic cross-region inference)
-- Python 3.9+ with `boto3` (host-side runner only)
-
-```bash
-pip3 install boto3
-aws configure
-```
-
-Optional — Discord alerts on confirmed findings:
-
-```bash
-DISCORD_WEBHOOK=https://discord.com/api/webhooks/... python3 web_hunter.py --target ...
-```
+High-volume chunk screening uses Haiku; Sonnet runs only on candidate findings needing deep verification.
 
 ---
 
@@ -285,3 +294,7 @@ reports/
 ## Legal
 
 Only run against targets explicitly listed in an authorized bug bounty program scope. Active scanning (Phases 4+5, `--confirm-authorized`) must only be used against in-scope targets. The authors assume no liability for unauthorized use.
+
+## License
+
+[MIT](LICENSE)
