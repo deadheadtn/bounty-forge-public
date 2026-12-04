@@ -17,3 +17,8 @@ jobs:
       - name: Syntax check Python modules
         run: |
           python -m py_compile runner.py workflow.py web_hunter.py shelley.py bountyforge_local/burp_bridge.py
+      - name: Run unit tests
+        run: |
+          python -m pip install --upgrade pip
+          pip install pytest
+          pytest -v -W error
